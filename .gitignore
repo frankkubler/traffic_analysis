@@ -16,3 +16,7 @@ var
 *.log
 kernel.errors.txt
 ov_cache/
+
+# Poids PyTorch : non versionnés, Ultralytics les retélécharge à la demande.
+# Seuls les modèles convertis en OpenVINO (models/*_openvino_model/) sont suivis.
+models/*.pt

@@ -66,14 +66,15 @@ def main():
     print(VIDEO)
 
     # Load OpenVINO model for better performance
-    MODEL = "models/yolov8s.pt"
+    # The .pt weights were only loaded to read the COCO class names once; the
+    # ones selected below are 2 car, 3 motorcycle, 5 bus, 7 truck. Keeping the
+    # load would pull a 21 MB checkpoint (and PyTorch) on every start.
+    # MODEL = "models/yolov8s.pt"
     # MODEL = "models/yolo11s.pt"
     # MODEL = "models/yolo26s.pt"
-    model = YOLO(MODEL)
-
-    # Get class names dictionary
-    CLASS_NAMES_DICT = model.model.names
-    print(CLASS_NAMES_DICT)
+    # model = YOLO(MODEL)
+    # CLASS_NAMES_DICT = model.model.names
+    # print(CLASS_NAMES_DICT)
 
     # model_openvino = YOLO("models/yolov8s_openvino_model/", task="detect")
     # model_openvino = YOLO("models/yolo11s_openvino_model", task='detect')

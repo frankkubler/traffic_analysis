@@ -1,3 +1,15 @@
+## Modèles
+
+Seuls les modèles **convertis au format OpenVINO** sont versionnés
+(`models/*_openvino_model/` : `.xml`, `.bin`, `metadata.yaml`) — ce sont eux que
+le script charge à l'exécution.
+
+Les poids PyTorch `models/*.pt` ne sont pas suivis par Git : ils ne servent qu'à
+produire ces IR. Ultralytics les retélécharge seul depuis ses assets officiels
+dès qu'un chemin `models/<nom>.pt` manque, et le fichier atterrit directement au
+bon endroit — il n'y a donc rien à faire avant de relancer une conversion. La
+commande d'export est donnée plus bas, section *Utilisation*.
+
 ## Accélération GPU Intel (OpenVINO)
 
 L'inférence peut être déportée sur un GPU intégré Intel via le backend OpenVINO
