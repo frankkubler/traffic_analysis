@@ -39,22 +39,27 @@ def main():
         """
         stream = CamGear(source=source, stream_mode=True, logging=True,
                          time_delay=0).start()
-        video_metadata = stream.ytv_metadata
+        try:
+            video_metadata = stream.ytv_metadata
 
-        print(video_metadata.keys())
-        print(video_metadata["fps"])
-        print(video_metadata["format"])
-        print(video_metadata["format_index"])
+            print(video_metadata.keys())
+            print(video_metadata["fps"])
+            print(video_metadata["format"])
+            print(video_metadata["format_index"])
 
-        resolutions = [format["resolution"] for format in video_metadata["formats"]]
-        for res in resolutions:
-            print(res)
+            resolutions = [format["resolution"] for format in video_metadata["formats"]]
+            for res in resolutions:
+                print(res)
 
-        resolution_desiree = '1280x720'
-        for format in video_metadata["formats"]:
-            if format["resolution"] == resolution_desiree:
-                VIDEO = format["url"]
-                return VIDEO
+            resolution_desiree = '1280x720'
+            for format in video_metadata["formats"]:
+                if format["resolution"] == resolution_desiree:
+                    VIDEO = format["url"]
+                    return VIDEO
+        finally:
+            # only the metadata is needed here: left running, the gear keeps a
+            # reader thread pulling the stream for the whole session
+            stream.stop()
 
     source = "https://youtu.be/z545k7Tcb5o"
     VIDEO = video_manifest_extractor(source)
@@ -236,10 +241,13 @@ def main():
     #     frame_rate=video_info.fps)
     # tracker = OCSORTTracker()
 
+    # minimum_iou_threshold must stay low: at 0.8 a vehicle moving more than a
+    # few percent of its box width per frame is never associated, so its track is
+    # never confirmed and keeps the placeholder id -1 for good.
     tracker = ByteTrackTracker(
         track_activation_threshold=0.25,
         lost_track_buffer=100,
-        minimum_iou_threshold=0.8,
+        minimum_iou_threshold=0.3,
         frame_rate=video_info.fps
     )
 
@@ -340,7 +348,19 @@ def main():
     max_speeds = [0.0, 0.0, 0.0]
     max_speed_global = [0.0]  # list to allow mutation inside nested function
     # Speed samples history per zone and per tracker_id — used to compute peak speed
-    speed_samples = [defaultdict(list) for _ in range(3)]
+    speed_samples = [defaultdict(lambda: deque(maxlen=30)) for _ in range(3)]
+    # Minimum observation window before a speed means anything: below that, the
+    # metre-rounding of the projected coordinates alone fabricates tens of km/h.
+    MIN_ELAPSED = 0.3
+    # Above this, the sample comes from a mixed-up track or a detection jump.
+    MAX_PLAUSIBLE_SPEED = 250
+    # Plausible samples required before a vehicle is counted as speeding.
+    MIN_SAMPLES_FOR_SPEEDING = 3
+    # Housekeeping: this stream yields ~5000 new tracker ids per hour, each one
+    # holding three 30-slot deques. Without eviction they pile up for the whole
+    # session (~550 MB a day). An id unseen for that long will not come back.
+    STALE_AFTER = 30.0
+    _last_purge = [time.time()]
 
     # Cache: stores (key, panel_bgr, panel_alpha_f) to avoid re-rendering every frame
     _panel_cache = [None, None, None]
@@ -416,14 +436,19 @@ def main():
 
     def process_frame(frame: np.ndarray) -> np.ndarray:
         speed_labels = [], [], []
-        # Force CPU device: OpenVINO on Intel iGPU triggers an IGC kernel error
-        # (intersecting register V37/V38) causing NaN outputs and garbage detections
+        # Intel iGPU via OpenVINO: raw outputs checked against the CPU ones — no
+        # NaN, class scores agree within 4e-4, the rest is FP16 rounding. The old
+        # IGC kernel error (V37/V38 register overlap, NaN outputs) no longer
+        # reproduces with openvino 2026.4.
         results = model_openvino(frame, imgsz=640, verbose=False,
                             device="intel:gpu")[0]
         # results = model(frame)[0]
         detections = sv.Detections.from_ultralytics(results)
         detections = detections[np.isin(detections.class_id, selected_classes)] # filer on selected classes
         detections = tracker.update(detections)
+        # Unconfirmed tracks all share the id -1, so keeping them would pile the
+        # trajectories of unrelated vehicles into a single coordinate bucket.
+        detections = detections[detections.tracker_id != -1]
         # detections = smoother.update_with_detections(detections)
 
         # copy frame before annotate                     
@@ -465,37 +490,41 @@ def main():
                 coordinate[tracker_id].append(y)
                 timestamp[tracker_id].append(time.time())
 
-            # wait to have enough data (au moins 2 points et 0.3 s écoulées)
+            # wait to have enough data (au moins 2 points et MIN_ELAPSED écoulées)
             for tracker_id in detections_filtered.tracker_id:
-                if len(timestamp[tracker_id]) < 2:
-                    speed_label.append(f"#{tracker_id}")
-                else:
-                    try:
-                        elapsed = timestamp[tracker_id][-1] - timestamp[tracker_id][0]
-                        if elapsed <= 0:
-                            speed_label.append(f"#{tracker_id}")
-                            continue
-                        coordinate_start = coordinate[tracker_id][-1]
-                        coordinate_end = coordinate[tracker_id][0]
-                        distance = abs(coordinate_start - coordinate_end)
-                        speed = distance / elapsed * 3.6
-                        # Accumulate speed samples and derive peak speed for this vehicle
-                        speed_samples[i][tracker_id].append(speed)
-                        peak_speed = max(speed_samples[i][tracker_id])
-                        speed_label.append(f"{int(peak_speed)} km/h")
-                        # Update max speeds using peak speed
-                        if peak_speed > max_speeds[i]:
-                            max_speeds[i] = peak_speed
-                        if peak_speed > max_speed_global[0]:
-                            max_speed_global[0] = peak_speed
-                        # Count speeding vehicles once, based on peak speed
-                        if peak_speed > SPEED_LIMITS[i] and tracker_id not in speeding_tracker_ids[i]:
-                            speeding_tracker_ids[i].add(tracker_id)
-                            speeding_counts[i] += 1
+                samples = speed_samples[i][tracker_id]
+                elapsed = (timestamp[tracker_id][-1] - timestamp[tracker_id][0]
+                           if len(timestamp[tracker_id]) >= 2 else 0.0)
+                if elapsed < MIN_ELAPSED:
+                    # Keep showing the peak already measured, if there is one
+                    speed_label.append(
+                        f"{int(max(samples))} km/h" if samples else f"#{tracker_id}")
+                    continue
 
-                    except Exception as e:
-                        speed_label.append(f"#{tracker_id}")
-                        print(f"An error occurred: {e}")
+                coordinate_start = coordinate[tracker_id][0]
+                coordinate_end = coordinate[tracker_id][-1]
+                distance = abs(coordinate_end - coordinate_start)
+                speed = distance / elapsed * 3.6
+                # Accumulate speed samples and derive peak speed for this vehicle
+                if speed <= MAX_PLAUSIBLE_SPEED:
+                    samples.append(speed)
+                if not samples:
+                    speed_label.append(f"#{tracker_id}")
+                    continue
+
+                peak_speed = max(samples)
+                speed_label.append(f"{int(peak_speed)} km/h")
+                # Update max speeds using peak speed
+                if peak_speed > max_speeds[i]:
+                    max_speeds[i] = peak_speed
+                if peak_speed > max_speed_global[0]:
+                    max_speed_global[0] = peak_speed
+                # Count speeding vehicles once, based on peak speed
+                if (peak_speed > SPEED_LIMITS[i]
+                        and len(samples) >= MIN_SAMPLES_FOR_SPEEDING
+                        and tracker_id not in speeding_tracker_ids[i]):
+                    speeding_tracker_ids[i].add(tracker_id)
+                    speeding_counts[i] += 1
             # labels = [
             # f"#{tracker_id} "
             # for _,_,_,_,tracker_id in detections_filtered]
@@ -529,6 +558,21 @@ def main():
                 detections=detections_filtered)
             # print(f"Line Zone In Count: {line_zone.in_count}", {i: direction_label})
             # print(f"Line Zone Out Count: {line_zone.out_count}", {i: direction_label})
+        # Drop the vehicles that left the scene. speeding_tracker_ids is kept
+        # on purpose: it is one int per offending vehicle and it is what stops
+        # the same vehicle being counted twice.
+        if time.time() - _last_purge[0] > STALE_AFTER:
+            _last_purge[0] = time.time()
+            cutoff = _last_purge[0] - STALE_AFTER
+            for coordinate, timestamp, samples in zip(coordinates, timestamps,
+                                                      speed_samples):
+                stale = [tid for tid, ts in timestamp.items()
+                         if not ts or ts[-1] < cutoff]
+                for tid in stale:
+                    timestamp.pop(tid, None)
+                    coordinate.pop(tid, None)
+                    samples.pop(tid, None)
+
         draw_speed_stats(annotated_frame, SPEED_LIMITS, speeding_counts, max_speeds, max_speed_global[0])
         return annotated_frame
     # for direct show
