@@ -10,6 +10,51 @@ dès qu'un chemin `models/<nom>.pt` manque, et le fichier atterrit directement a
 bon endroit — il n'y a donc rien à faire avant de relancer une conversion. La
 commande d'export est donnée plus bas, section *Utilisation*.
 
+## Vue en plan
+
+Sous l'image, un bandeau montre la scène vue du dessus : une piste par zone,
+graduée tous les 20 mètres.
+
+Rien n'y est estimé. L'homographie de chaque zone (`ViewTransformer`) produit
+déjà, pour chaque véhicule et chaque image, sa position réelle en mètres sur la
+chaussée ; seule la composante longitudinale servait jusqu'ici, pour la vitesse.
+La vue en plan se contente de dessiner ces mêmes coordonnées. La position
+latérale est conservée non arrondie : sur une chaussée de 6 m, l'arrondi au
+mètre du calcul de vitesse ne laisserait que six positions possibles.
+
+Un point par véhicule, vert sous la limite de la zone et rouge au-dessus — seules
+les infractions portent leur vitesse, sans quoi les étiquettes se recouvrent dès
+que le trafic est dense. La traînée grise est la trajectoire métrique récente.
+
+Le plan se lit comme l'image : le fond de la scène est à gauche, le plus près de
+la caméra à droite, et **le véhicule en haut d'une piste est celui le plus à
+droite à l'écran**. L'axe latéral est donc retourné à l'affichage : les
+coordonnées brutes de l'homographie placent leur zéro du côté gauche de l'image,
+ce qui inverserait la lecture.
+
+Les deux échelles diffèrent volontairement. L'échelle longitudinale est déduite
+de la largeur de l'image, pour que la zone la plus longue l'occupe entièrement ;
+l'échelle latérale est plus serrée, sans quoi les trois pistes atteindraient
+336 px de haut et la dernière sortirait de l'écran. Le plan est donc dilaté dans
+le sens de la marche.
+
+Réglages, dans `main()` :
+
+| Constante | Rôle |
+|---|---|
+| `PLAN_PX_PER_M_X` | échelle longitudinale, calculée depuis la largeur de l'image |
+| `PLAN_PX_PER_M_Y` | échelle latérale, en pixels par mètre |
+| `PLAN_FRESH` | délai sans détection au-delà duquel un véhicule n'est plus dessiné |
+| `PLAN_TRACE` | nombre de positions gardées par véhicule pour la traînée |
+| `PLAN_MARGIN`, `PLAN_LABEL_H` | marges et hauteur des libellés |
+
+`PLAN_FRESH` n'est pas un détail d'affichage : la purge des véhicules partis ne
+passe que toutes les `STALE_AFTER` secondes, et sans ce filtre des points
+immobiles restent sur le plan longtemps après le passage.
+
+Les dimensions des pistes sont relues depuis `TARGETS` (`ZONE_SIZES`) : changer
+la géométrie des zones suffit, le plan suit.
+
 ## Accélération GPU Intel (OpenVINO)
 
 L'inférence peut être déportée sur un GPU intégré Intel via le backend OpenVINO
@@ -123,3 +168,78 @@ des cas, c'est que le modèle chargé est un `.pt` et non le dossier
 | `available_devices` → `['CPU']` seul | pilote absent, ou utilisateur hors du groupe `render` |
 | Premier appel très lent (20–40 s) | compilation des kernels ; le cache OpenVINO la supprime aux runs suivants |
 | Aucun gain face au CPU | modèle exporté en FP32 — réexporter avec `half=True` |
+## Pistes d'amélioration
+
+Classées par rapport entre l'effet obtenu et le travail à fournir. Chacune
+indique ce qui est déjà en place, pour éviter de repartir de zéro à la reprise.
+
+### 1. Temps inter-véhiculaire
+
+`plan_tracks` contient la position métrique de chaque véhicule. L'écart entre
+deux véhicules d'une même voie s'en déduit en mètres, puis en secondes une fois
+divisé par la vitesse. En dessous de deux secondes, la distance de sécurité
+n'est pas respectée : c'est une métrique de sécurité routière standard, qu'on ne
+voit quasiment jamais dans une démonstration de détection.
+
+Reste à faire : regrouper les véhicules par voie — la coordonnée latérale le
+permet, la chaussée faisant 6 m —, trier par position longitudinale, calculer
+les écarts successifs.
+
+### 2. Détection d'incidents
+
+Trois règles simples sur des données déjà disponibles : véhicule immobile sur
+une voie (vitesse quasi nulle maintenue, déjà observé sur ce flux), circulation
+à contresens (signe de la progression longitudinale opposé à celui de la zone),
+congestion naissante (chute de la vitesse moyenne d'une zone). C'est ce qui fait
+passer le projet du comptage à la supervision.
+
+### 3. Mémoire des passages et tableau de bord
+
+Tout est perdu à la fermeture. Enregistrer chaque passage — horodatage, zone,
+classe, vitesse — dans une base SQLite ouvrirait les statistiques temporelles :
+débit horaire, distribution des vitesses, part de poids lourds, comparaison
+jour/nuit.
+
+### 4. Lissage des vitesses
+
+La vitesse est dérivée d'une différence de positions arrondies au mètre, ce qui
+reste bruité : en simulation, un véhicule réellement à 110 km/h affiche un pic
+médian d'environ 124 km/h. Un filtre de Kalman sur la position métrique, avec la
+vitesse dans le vecteur d'état, remplacerait cette dérivation par une estimation
+et donnerait des chiffres stables. C'est le préalable à toute lecture sérieuse
+des vitesses affichées.
+
+### 5. Configuration externalisée
+
+Les huit tableaux de coordonnées des polygones, les longueurs réelles (75, 85 et
+80 m), les limites de vitesse et l'URL du flux sont codés en dur : le projet ne
+fonctionne que sur cette caméra. Un fichier de configuration, alimenté par un
+petit outil de calibration — cliquer quatre points sur une image, saisir la
+longueur réelle —, le rendrait utilisable sur n'importe quel flux.
+
+### 6. Compléments rapides
+
+- `sv.HeatMapAnnotator`, déjà importé et commenté, révélerait les voies
+  réellement empruntées et les points de freinage.
+- Enregistrer un clip de quelques secondes à chaque infraction détectée
+  transformerait les compteurs en éléments consultables.
+
+## Limites connues
+
+- **Justesse des vitesses** : voir la piste 4 ci-dessus.
+- **Une seule caméra** : voir la piste 5.
+- **Aucun test automatisé.** La CI contrôle la cohérence de `uv.lock`, les
+  erreurs de syntaxe et les noms indéfinis, mais ne vérifie aucun comportement.
+  Elle n'installe pas les dépendances : l'environnement complet pèse 6,2 Go.
+- **Lecture de plaques exclue.** La question revient naturellement : elle est
+  tranchée par la résolution. L'homographie donne l'échelle exacte — une plaque
+  française (520 mm) mesure **13 px de large au fond de la scène et 46 px au
+  plus près de la caméra**, soit des caractères de 1,9 à 6,8 px de hauteur. Un
+  OCR demande 16 px minimum, 20 à 25 px pour un taux de lecture correct : il
+  manque un facteur trois dans le meilleur cas. Un agrandissement du véhicule le
+  plus proche le confirme, la plaque n'y est qu'un rectangle clair. Il faudrait
+  une caméra dédiée, cadrée serré sur une voie et bien plus définie.
+- **Flux YouTube** : l'URL extraite du manifeste porte sa propre date de
+  péremption (paramètre `expire`), six heures après son obtention. Au-delà, il
+  faut relancer l'extraction — une session continue plus longue suppose de
+  rafraîchir l'URL en cours de route.

@@ -302,6 +302,8 @@ def main():
     ]), axis=0)
 
     TARGETS = TARGETS.reshape(3, 4, 2)
+    # (largeur, longueur) de chaque zone, en metres, relues depuis TARGETS
+    ZONE_SIZES = [(int(t[1][0]) + 1, int(t[2][1]) + 1) for t in TARGETS]
     # class searching transformation matrix between
     #  SOURCE and TARGET to get speed estimation
 
@@ -362,6 +364,104 @@ def main():
     # session (~550 MB a day). An id unseen for that long will not come back.
     STALE_AFTER = 30.0
     _last_purge = [time.time()]
+
+    # ---- Vue en plan --------------------------------------------------------
+    # L'homographie de chaque zone donne deja la position metrique (x, y) de
+    # chaque vehicule ; seule la composante y servait, pour la vitesse. La vue
+    # en plan ne fait que dessiner ces memes coordonnees vues du dessus.
+    PLAN_MARGIN = 12         # marge interieure du bandeau, en pixels
+    # Echelle longitudinale : la zone la plus longue occupe toute la largeur
+    # de l'image.
+    PLAN_PX_PER_M_X = ((video_info.width - 2 * PLAN_MARGIN)
+                       / max(lg for _, lg in ZONE_SIZES))
+    # Echelle laterale, volontairement plus serree : a l'echelle longitudinale,
+    # les trois pistes feraient 336 px de haut et la derniere sortirait de
+    # l'ecran. Le plan est donc dilate dans le sens de la marche.
+    PLAN_PX_PER_M_Y = 7
+    # Au-dela de ce delai sans nouvelle detection, un vehicule n'est plus
+    # dessine : la purge, elle, ne passe que toutes les STALE_AFTER secondes et
+    # laisserait des points immobiles longtemps apres le passage.
+    PLAN_FRESH = 1.0
+    PLAN_LABEL_H = 16        # hauteur reservee au libelle de chaque piste
+    PLAN_TRACE = 14          # points de trajectoire gardes par vehicule
+    plan_tracks = [defaultdict(lambda: deque(maxlen=PLAN_TRACE))
+                   for _ in range(3)]
+    _plan_bg = [None]        # fond statique, calcule une seule fois
+
+    def _plan_geometry():
+        """Taille du bandeau et origine ecran de chaque piste."""
+        w = PLAN_MARGIN * 2 + int(max(lg for _, lg in ZONE_SIZES)
+                                  * PLAN_PX_PER_M_X)
+        y, origins = PLAN_MARGIN, []
+        for lw, _ in ZONE_SIZES:
+            y += PLAN_LABEL_H
+            origins.append((PLAN_MARGIN, y))
+            y += int(lw * PLAN_PX_PER_M_Y)
+        return w, y + PLAN_MARGIN, origins
+
+    def _plan_background():
+        """Chaussee de chaque zone, a l'echelle, graduee tous les 20 m."""
+        w, h, origins = _plan_geometry()
+        bg = np.full((h, w, 3), 18, dtype=np.uint8)
+        for i, ((lw, lg), (x0, y0)) in enumerate(zip(ZONE_SIZES, origins)):
+            c = colors.by_idx(i)
+            bgr = (c.b, c.g, c.r)
+            pw, ph = int(lg * PLAN_PX_PER_M_X), int(lw * PLAN_PX_PER_M_Y)
+            cv2.rectangle(bg, (x0, y0), (x0 + pw, y0 + ph), (38, 38, 38), -1)
+            cv2.rectangle(bg, (x0, y0), (x0 + pw, y0 + ph), bgr, 1)
+            for m in range(0, lg + 1, 20):
+                x = x0 + int(m * PLAN_PX_PER_M_X)
+                cv2.line(bg, (x, y0), (x, y0 + ph), (62, 62, 62), 1)
+                cv2.putText(bg, f"{m} m", (x + 4, y0 + ph - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (120, 120, 120), 1)
+            direction = "Dir. West" if i == 0 else "Dir. East"
+            cv2.putText(bg, f"Zone {i + 1} - {direction} - {lg} m - "
+                            f"max {SPEED_LIMITS[i]} km/h",
+                        (x0, y0 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, bgr, 1)
+        return bg
+
+    def draw_plan_view():
+        """Bandeau vu du dessus : un point par vehicule a sa position reelle.
+
+        Rouge des que le pic mesure depasse la limite de la zone. La trainee
+        est la trajectoire metrique recente, pas un lissage d'image.
+        """
+        if _plan_bg[0] is None:
+            _plan_bg[0] = _plan_background()
+        plan = _plan_bg[0].copy()
+        now = time.time()
+        _, _, origins = _plan_geometry()
+        for i, ((lw, lg), (x0, y0)) in enumerate(zip(ZONE_SIZES, origins)):
+            for tid, track in plan_tracks[i].items():
+                ts = timestamps[i].get(tid)
+                if not track or not ts or now - ts[-1] > PLAN_FRESH:
+                    continue
+                # L'axe lateral est retourne pour que le plan se lise comme
+                # l'image : le vehicule en haut d'une piste est celui le plus a
+                # droite a l'ecran. Pris tel quel, xm = 0 tombe du cote gauche
+                # de l'image et la correspondance s'inverse.
+                # Le demi-metre ajoute recentre la voie dans sa piste : la
+                # coordonnee utile va de 0 a lw - 1 pour une piste haute de lw.
+                pts = []
+                for xm, ym in track:
+                    avance = min(max(ym, 0), lg) * PLAN_PX_PER_M_X
+                    lateral = lw - 1 - min(max(xm, 0), lw - 1) + 0.5
+                    pts.append((x0 + int(avance),
+                                y0 + int(lateral * PLAN_PX_PER_M_Y)))
+                for a, b in zip(pts, pts[1:]):
+                    cv2.line(plan, a, b, (70, 70, 70), 1)
+                samples = speed_samples[i].get(tid)
+                peak = max(samples) if samples else 0.0
+                speeding = peak > SPEED_LIMITS[i]
+                col = (60, 60, 235) if speeding else (120, 220, 120)
+                cv2.circle(plan, pts[-1], 4, col, -1)
+                # seules les infractions sont chiffrees : au-dela, les
+                # etiquettes se recouvrent des que le trafic est dense
+                if speeding:
+                    cv2.putText(plan, f"{int(peak)} km/h",
+                                (pts[-1][0] - 14, pts[-1][1] - 7),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
+        return plan
 
     # Cache: stores (key, panel_bgr, panel_alpha_f) to avoid re-rendering every frame
     _panel_cache = [None, None, None]
@@ -467,7 +567,8 @@ def main():
                 view_transformer,
                 speed_label,
                     coordinate,
-                    timestamp) in enumerate(zip(
+                    timestamp,
+                    plan_track) in enumerate(zip(
                     zones,
                     zone_annotators,
                     box_annotators,
@@ -480,16 +581,22 @@ def main():
                     view_transformers,
                     speed_labels,
                     coordinates,
-                    timestamps)):
+                    timestamps,
+                    plan_tracks)):
             mask = zone.trigger(detections=detections)
             detections_filtered = detections[mask]
             points = detections_filtered.get_anchors_coordinates(
                     anchor=sv.Position.BOTTOM_CENTER)
             # Intégrer le transformateur de vue dans un pipeline de détection existant
-            points = view_transformer.transform_points(points=points).astype(int)
-            for tracker_id, [_, y] in zip(detections_filtered.tracker_id, points):
+            points_m = view_transformer.transform_points(points=points)
+            points = points_m.astype(int)
+            for tracker_id, [_, y], (xm, ym) in zip(
+                    detections_filtered.tracker_id, points, points_m):
                 coordinate[tracker_id].append(y)
                 timestamp[tracker_id].append(time.time())
+                # position non arrondie : sur 6 m de large, l'arrondi au metre
+                # ne laisserait que six positions laterales a la vue en plan
+                plan_track[tracker_id].append((xm, ym))
 
             # wait to have enough data (au moins 2 points et MIN_ELAPSED écoulées)
             for tracker_id in detections_filtered.tracker_id:
@@ -565,17 +672,28 @@ def main():
         if time.time() - _last_purge[0] > STALE_AFTER:
             _last_purge[0] = time.time()
             cutoff = _last_purge[0] - STALE_AFTER
-            for coordinate, timestamp, samples in zip(coordinates, timestamps,
-                                                      speed_samples):
+            for coordinate, timestamp, samples, track in zip(
+                    coordinates, timestamps, speed_samples, plan_tracks):
                 stale = [tid for tid, ts in timestamp.items()
                          if not ts or ts[-1] < cutoff]
                 for tid in stale:
                     timestamp.pop(tid, None)
                     coordinate.pop(tid, None)
                     samples.pop(tid, None)
+                    track.pop(tid, None)
 
         draw_speed_stats(annotated_frame, SPEED_LIMITS, speeding_counts, max_speeds, max_speed_global[0])
-        return annotated_frame
+
+        # Le plan est ajoute sous l'image plutot qu'incruste : il ne masque
+        # ainsi aucune partie de la scene.
+        plan = draw_plan_view()
+        width = annotated_frame.shape[1]
+        if plan.shape[1] < width:
+            plan = np.hstack([plan, np.full(
+                (plan.shape[0], width - plan.shape[1], 3), 18, dtype=np.uint8)])
+        elif plan.shape[1] > width:
+            plan = plan[:, :width]
+        return np.vstack([annotated_frame, plan])
     # for direct show
     cap = cv2.VideoCapture(VIDEO)
     # fps = int(cap.get(cv2.CAP_PROP_FPS))
