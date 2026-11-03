@@ -1,7 +1,8 @@
-# This workflow will install Python dependencies, run tests and lint with a single version of Python
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-python
+# Contrôles rapides, sans installation des dépendances : `uv sync` tirerait
+# torch et le bloc CUDA, soit 6,2 Go, pour un dépôt qui n'a pas de suite de
+# tests. Ce que la CI vérifie ici tient en une trentaine de secondes.
 
-name: Python application
+name: Contrôles
 
 on:
   push:
@@ -13,28 +14,40 @@ permissions:
   contents: read
 
 jobs:
-  build:
-
+  controles:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v3
-      with:
-        python-version: "3.11"
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install flake8 pytest
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-    - name: Lint with flake8
-      run: |
-        # stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-        # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
-    # - name: Test with pytest
-    #   run: |
-    #     pip install pytest pytest-cov
-    #     pytest tests.py --doctest-modules --junitxml=junit/test-results.xml --cov=com --cov-report=xml --cov-report=html
+      - uses: actions/checkout@v7
+
+      - name: Installer uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+
+      - name: Installer Python
+        run: uv python install 3.12
+
+      - name: uv.lock à jour vis-à-vis de pyproject.toml
+        run: uv lock --check
+
+      - name: Une seule variante d'opencv déclarée
+        # opencv-python et opencv-python-headless posent les mêmes 39 fichiers
+        # sous cv2/ : le dernier installé écrase l'autre, et désinstaller l'un
+        # laisse le module de l'autre amputé (ni __version__, ni imshow).
+        run: |
+          if grep -q 'opencv-python-headless' pyproject.toml; then
+            echo "::error file=pyproject.toml::opencv-python-headless écrase le cv2 d'opencv-python ; n'en garder qu'un"
+            exit 1
+          fi
+
+      - name: Erreurs de syntaxe et noms indéfinis
+        # Les notebooks sont exclus : ce sont des brouillons d'exploration,
+        # où un nom défini dans une cellule effacée est attendu.
+        run: uvx ruff check --select E9,F63,F7,F82 --exclude '*.ipynb' --output-format github .
+
+      - name: Compilation des sources
+        run: uv run --no-project python -m compileall -q object_tracking_speed_estimation.py
+
+      - name: Relecture complète — indicative, ne bloque pas
+        run: uvx ruff check --exclude '*.ipynb' --output-format github . || true
